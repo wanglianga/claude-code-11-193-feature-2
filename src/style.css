@@ -513,6 +513,193 @@ button {
   background: var(--sold-border);
 }
 
+/* ---------- 轮椅路线叠加层 ---------- */
+
+.route-overlay {
+  position: absolute;
+  left: 0;
+  top: 0;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.route-line {
+  stroke: #1d4cc4;
+  stroke-width: 5;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0.9;
+  filter: drop-shadow(0 0 2px rgba(255, 255, 255, 0.9));
+}
+
+.route-entrance circle,
+.route-turn circle,
+.route-lift circle,
+.route-target circle {
+  stroke: #fff;
+  stroke-width: 1.5;
+}
+
+.route-entrance circle { fill: #1f6f5b; }
+.route-turn circle { fill: #1d4cc4; }
+.route-lift circle { fill: #8a5a00; }
+.route-target circle { fill: #b3261e; }
+
+.route-entrance text,
+.route-turn text,
+.route-lift text,
+.route-target text {
+  fill: #fff;
+  font-size: 9px;
+  font-weight: 800;
+  font-family: system-ui, sans-serif;
+}
+
+/* ---------- 轮椅通行指引面板 ---------- */
+
+.access-panel {
+  border: 1px solid #b9c8c2;
+  border-radius: 8px;
+  background: #fff;
+  padding: 8px 10px 10px;
+}
+
+.access-panel h2 {
+  margin: 0 0 6px;
+  font-size: 13px;
+  color: var(--ink);
+}
+
+.access-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.access-btn {
+  border: 1px solid var(--line);
+  background: #eef3f0;
+  border-radius: 6px;
+  padding: 4px 10px;
+  cursor: pointer;
+  font-size: 12px;
+}
+
+.access-btn:hover { filter: brightness(0.97); }
+.access-btn.active { border-color: var(--accent); background: #dcefe8; font-weight: 700; }
+.access-btn.danger.active { border-color: var(--error); background: #fbe4e1; color: var(--error); }
+
+.access-revision {
+  font-size: 11px;
+  color: var(--ink-soft);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+}
+
+.access-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.access-btn.target {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.25;
+  padding: 3px 8px;
+}
+
+.access-btn.target small {
+  font-size: 10px;
+  color: var(--ink-soft);
+}
+
+.access-status {
+  display: block;
+  border: 1px solid #d4ded9;
+  border-radius: 6px;
+  background: #f8faf9;
+  padding: 6px 9px;
+  min-height: 34px;
+  font-size: 12px;
+}
+
+.access-status.is-ok { border-color: #9cc7b8; background: #f0f8f4; }
+.access-status.is-error { border-color: #e0b1ab; background: #fdf2f0; }
+
+.route-summary { margin: 0 0 4px; }
+.route-summary strong { font-size: 14px; color: var(--accent); }
+
+.route-steps {
+  margin: 4px 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+}
+
+.route-channels {
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  color: var(--ink-soft);
+  font-family: ui-monospace, Menlo, Consolas, monospace;
+  word-break: break-all;
+}
+
+.route-alternate {
+  border: 1px dashed var(--accent);
+  border-radius: 6px;
+  padding: 5px 8px;
+  background: #f2faf6;
+  margin-top: 4px;
+}
+
+.unreachable-title {
+  margin: 0 0 4px;
+  font-weight: 700;
+  color: var(--error);
+}
+
+.unreachable-reasons {
+  margin: 4px 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 2px;
+}
+
+.alternate-box { margin-top: 6px; }
+.alternate-title { margin: 0 0 4px; font-weight: 700; color: var(--accent); }
+.no-alternate { margin: 4px 0; font-weight: 700; color: var(--error); }
+
+.access-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.access-meta {
+  font-size: 11px;
+  color: var(--ink-soft);
+}
+
+.access-receipt {
+  display: block;
+  margin-top: 6px;
+  border-top: 1px dashed #c8d4cf;
+  padding-top: 5px;
+  font-size: 11.5px;
+  color: var(--ink-soft);
+}
+
+.access-receipt.stale {
+  color: var(--error);
+  font-weight: 700;
+}
+
 /* ---------- 小高度/窄宽度兜底 ---------- */
 
 @media (max-width: 760px) {

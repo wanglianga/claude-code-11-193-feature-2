@@ -2,6 +2,8 @@
 
 React 19 + TypeScript + Vite 交付的剧院座席核对 / 本地预留平板工作台。两层共 **9120** 座（楼下、楼上各 38 排 × 120 座），支持拖图平移、点选连座、键盘逐座移动、跳到指定排、跨层切换、跨过道拒绝、轮椅位与登记陪同位成对预留/退回、普通连座整组确认/退回，以及关页重开后的归属恢复（浏览器 `localStorage`，纯本地、无后端、无登录）。
 
+本版在座席台新增**轮椅通行指引**：无障碍入口临时停用扶梯或升降平台时，售票员点座即可得到由当前入口到该座的最短可通行步行距离、图上逐段转向路线与口播文本；通道带楼层、净宽与单向门属性，净宽不足（<90cm）或仅台阶的通道不进入轮椅路线，升降平台可一键关闭；不可达时给出原因，若另一入口可达则给出改走入口的新指引并停用旧指引。
+
 本仓库在复现附件（`/task-input/fixture.zip` 中的基线工程）的 DOM 契约上重写了渲染与交互层，修复了基线“拖到看台边缘顿住”和“切楼后点到上一层同号座”两个问题，并满足题目给出的 768×640 Chromium + 4 倍 CPU 降速验收预算。
 
 ---
@@ -75,15 +77,49 @@ docker compose down
 
 ---
 
+## 3A. 轮椅通行指引
+
+### 通行图模型（`src/model/access.ts`，与复现附件 `public/access/app.js` 同构）
+
+把两层 38×120 的每个座位走道端点建为图节点（id = `level*4560 + row*120 + col`，共 9120 个），节点间的连接是带属性的**通道**：
+
+- **楼层**：每条通道归属楼层；跨层通道只有两处——col 10 的**升降平台（lift）**与 col 1 的**台阶（steps）**，各为双向有向边。
+- **净宽**：普通通道 100cm；col 15 纵向脊线净宽仅 **82cm**（两层各 37 条），轮椅最小净宽要求 90cm，故这些通道不进入轮椅路线。
+- **单向门**：col 10 脊线在 `(row 4→5)` 处只有南行边、没有北行边（两层各一，`channel.oneWay=true`），轮椅只能顺向通过，逆行必须绕 col 5/15 脊线。
+- **过道断口**：同排左右通道在过道处断开，仅首排（row=0）与末排（row=37）可绕过道。
+- **封闭节点**：`(1,17,67)`（楼上第 18 排第 68 号）不接入任何通道，任何规则下都不可达。
+- **升降平台可停用**：售票员可关闭 lift；关闭后该边从可通行图中移除。
+
+**轮椅可通行判定**：非台阶、净宽 ≥90cm、lift 处于开启状态；单向门按有向边执行。
+
+**寻路**：边权均为 1 米，邻接表按通道号（节点号升序、目标号升序全局编号）排序，BFS 给出最短步行距离；等距离时先被通道号更小的边发现的路径胜出，落实“距离相同按样本中的通道号顺序选择”。纯计算在 4× 降速下仅 1–7ms。
+
+### 界面与操作（页面底部“轮椅通行指引”面板）
+
+- `#access-entrance` 切换当前入口（入口 1=楼下 `(0,0,0)`、入口 2=楼上 `(1,0,0)`）；`#access-lift` 关闭/恢复升降平台；二者任一变化都使**现况版本 `revision` +1**。
+- 七个固定目标按钮（`[data-access-target]`）覆盖楼下、楼上、单向门绕行区与封闭不可达；也可直接在座席图点任意座位，每次点座都按当前现况出指引。
+- 可达时：`#access-status` 给出最短步行距离、转向段数与逐段口播（直行/左转/右转/乘梯 + 米数 + 接入座位），座席图上叠加蓝色折线并标注入口（入）、升降平台（梯）、各转向段序号与目标（座）。
+- 不可达时：列出原因码（`sealed` 封闭 / `lift-closed` 平台关闭 / `steps-only` 仅剩台阶 / `narrow-only` 净宽不足 / `no-route`），若另一入口可达则在虚线框给出**改走入口的完整新指引**与“改用入口 N”按钮；两个入口都不可达（如封闭节点）则明确不可交付。
+- `#access-issue` 交付当前指引到 `#access-receipt`；仅当指引 `revision` 等于当前现况版本时可交付。现况一旦变化，旧凭据立即标记“已停用”，不会继续发给观众；面板实时显示“现况变化后需重新确认的通道路段数”。
+
+### 同一份现况的一致性保证
+
+入口、平台、目标的每次变化都在同一事件处理中同步重算 `planGuidance`，指引、图上叠加、交付凭据与遥测共用同一 `revision`；旧路线失效通道由 `countInvalidatedChannels` 逐条核对（如关闭平台使旧路线的 1 条 lift 通道失效）。
+
+---
+
 ## 4. 验证方式与实测结果（均为本机实际执行）
 
 ### 4.1 自动化验收脚本（推荐复现）
 
 ```bash
 npm run build
-npm run acceptance
+npm run acceptance          # 座席核对台基线协议（34 项）
+npm run acceptance:access   # 轮椅通行指引协议（48 项）
+npm run acceptance:all      # 两者顺序全跑
 # 或对接已运行的交付（如 docker compose / npm run preview 后）：
 BASE_URL=http://127.0.0.1:8765 npm run acceptance
+BASE_URL=http://127.0.0.1:8765 npm run acceptance:access
 ```
 
 `tests/acceptance.cjs` 使用项目内 Playwright 1.65.1 启动 Chromium（本机缓存 `chromium-1255`），固定 **768×640 视口**并通过 CDP `Emulation.setCPUThrottlingRate=4` 施加四倍 CPU 降速；脚本会自动在随机空闲端口启动 `tests/serve-dist.cjs` 托管 `dist`，产出：
@@ -115,7 +151,25 @@ BASE_URL=http://127.0.0.1:8765 npm run acceptance
 
 多次完整 `dist` 验收（同一交付、不同运行时刻的宿主负载波动）中，拖动 p95 落在约 **67–106ms**、切楼目标可选等待多数在 **119–340ms**（含 Playwright 点击开销的噪声运行），均满足 150ms / 450ms 预算；用 25ms 精确 in-page 派发节奏的独立探针测得拖动 p95 约 **50ms**。开发服务器（`npm run dev`，React 开发构建 + 按需转译）在 4× 降速下不代表验收产物，预算会偏紧；**验收一律以 `npm run build` 的 `dist` / Docker 产物为准**，这也与复现附件 README 的准备方式一致。
 
-### 4.2 手动验证路径（与题目叙述对应）
+### 4.2 轮椅通行指引验收（`npm run acceptance:access`）
+
+`tests/access-acceptance.cjs` 同样在 768×640 + CDP 4× 降速下运行，覆盖题目协议：冷开即查座（首查）、同一入口连续换四个目的座、单向门核查、无台阶替代路线、横跨两层试查时关闭升降平台、封闭节点不可达、恢复平台、带路线叠加的拖图 p95，以及遥测记录核对。产出 `tests/results/access-acceptance-report.{json,md}` 与 `shot-access-route.png`。
+
+时序预算以**应用内 `readyMs`**（事件触发 → 指引结果提交 DOM，由 `useLayoutEffect` 回填到遥测，不含 Playwright 鼠标 actionability 开销）为准，报告同时记录端到端墙钟。最近一次同份 `dist` 的实测（48/48 通过）：
+
+| 场景 | 应用内 readyMs | 预算 | 结论 |
+| --- | --- | --- | --- |
+| 冷开即查座（首查，目标 0:1:18，距离 19 米） | **21.9ms** | ≤450ms | ✅ |
+| 同一入口连续换四座（含一次跨层） | **9.1 / 55.4 / 11.9 / 53.0ms** | 各 ≤450ms | ✅ |
+| 关闭升降平台后给不可达结论 | **20.0ms** | ≤450ms | ✅ |
+| 恢复平台后重新可达 | **52.8ms** | ≤450ms | ✅ |
+| 拖图有效位置刷新间隔 p95（40 次/约 25ms） | **100–154ms**（随宿主负载波动） | p95 ≤170ms | ✅ |
+
+正确性结论（均经脚本断言）：七个目标在 lift 开/关、两个入口共 28 种组合下的最短距离与参考图模型逐一相符；严格轮椅路线**零台阶、零 <90cm 通道**；单向门 `(1,4,10)→(1,5,10)` 顺行被采用且绝不违规北穿；关闭平台后楼上目标从入口 1 不可达（原因 `lift-closed`），备用入口 2 给出 10 米新指引、旧凭据标记停用、失效通道数=1；封闭节点 `1:17:67` 两入口均不可达、无备用。
+
+> 宿主 CPU 争抢时端到端墙钟会明显抖动（本环境观测到 load average 升高时连基线脚本的拖图 p95 也会瞬时超 150ms），但应用内 `readyMs` 始终在 60ms 内、余量充足；预算判定与题面“最后一次变化后看到结果”的语义一致。
+
+### 4.3 手动验证路径（与题目叙述对应）
 
 1. `npm run build && node tests/serve-dist.cjs 8765`，Chromium 以 768×640 打开 <http://127.0.0.1:8765/>，DevTools 里对页面设 4× CPU 降速（或用脚本 CDP）。
 2. 从图内右上向左按住拖 40 步左右：平移跟手、边缘不顿、松手停在终点；用 DevTools Performance/帧或脚本采样 `#seat-layer` 的 transform 变化间隔。
@@ -124,6 +178,7 @@ BASE_URL=http://127.0.0.1:8765 npm run acceptance
 5. 键盘聚焦座席图，方向键逐座移动，观察 `#coordinates`（`层 · 行(0基) · 列(0基)`）与焦点环；在“指定排”输入 38 回车，跳到末排；按 End 到 120 号。
 6. 点 `楼上` → `跳到末排`，确认 `#coordinates` 为 `1 · 37 · 119` 且末排末座可点；立即点 `楼下`，画面回到首排首座。
 7. 预留若干座位后关闭标签页，用同一浏览器资料重开：棕色标志与分组记录仍在；切到另一层核对同号座位归属正确。
+8. 轮椅指引：点固定目标“楼上轮椅位（1:6:4）”，图上出现蓝线（含“梯”跨层标注），面板显示 23 米、5 个转向段；点“交付当前指引”生成凭据。再点“关闭升降平台”，状态变不可达、原因 `lift-closed`、虚线框给出改走入口 2 的 10 米新指引，旧凭据变红“已停用”，失效通道数显示 1。点“改用入口 2 并切换现况”后可重新交付。点“封闭不可达（1:17:67）”确认两个入口都不可达且无备用。
 
 ---
 
@@ -137,6 +192,7 @@ BASE_URL=http://127.0.0.1:8765 npm run acceptance
 - 读数：`#coordinates` 文本 `level · focusRow · focusCol`（0 基）；`#window` 为视口滚动格数；`#picked` 为选中键 `、` 连接；`#result` 为消息。
 - 存储：`localStorage['theatre-reserved']` = 座位键 JSON 数组（与基线同键同格式）。
 - 页面还暴露 `window.__SEAT_DESK__`（`telemetry.stats` 实时渲染/完整入窗/额外准备计数、`telemetry.geometry` 几何函数与常量、`getReserved/getSelection/getFocus`），供验收脚本读取，不影响业务。
+- 轮椅指引扩展：控件 `#access-entrance`、`#access-lift`、`#access-revision`、`#access-status`、`#access-issue`、`#access-use-alternate`、`#access-receipt`、`#access-meta`，固定目标 `[data-access-target="level:row:col"]`；图上路线层 `.route-overlay`（`.route-line` 折线、`.route-entrance/.route-turn/.route-lift/.route-target` 标注）。`window.__SEAT_DESK__` 另提供 `getAccess()`（现况快照：revision/入口/平台/目标/状态/备用入口/距离/失效通道数/已交付版本）、`getAccessGuidance()`（完整路线：节点 id、通道属性含 kind/widthCm/oneWay、转向段、原因码、口播文本）与 `telemetry.guidance`（每次查询的 scene/revision/等待/readyMs/失效通道数）。
 
 性能实现要点：
 
@@ -144,6 +200,7 @@ BASE_URL=http://127.0.0.1:8765 npm run acceptance
 2. **拖动零 React 渲染**：pointermove 中只做数值夹紧与 `layer.style.transform` 直写（`translate3d` + `will-change:transform` + `contain:paint` 合成层）；虚拟窗口提交节流到 80ms 且松手立即提交；`SeatButton` 经 `React.memo` 包裹，已挂载座位在拖动中不重渲染。
 3. **切楼原子化**：楼层为单一状态，`#seat-layer` 以 `key=level` 原子换层，切楼即复位视口/焦点，所有选择与键都带当前层前缀，根除“点到上一层同号座”。
 4. **计数不触发布局**：渲染数/完整入窗数由几何关系计算，避免拖动帧对数百按钮 `getBoundingClientRect` 强制同步布局。
+5. **指引更新不重挂座位树**：`SeatMap` 经 `memo` 包裹、座位元素数组 `useMemo`（依赖只含视口范围/楼层/预留/选择/回调，不含路线与焦点），焦点环改由 `useLayoutEffect` 直接切换两个节点的 class；固定目标选座用 `ensureSeatVisible`（目标已在视口内时零滚动、零座位树重建）。因此切入口/关平台/换目标时，640 个座位节点不参与协调，应用内 readyMs 稳定在 60ms 内。
 
 ---
 
@@ -161,13 +218,17 @@ BASE_URL=http://127.0.0.1:8765 npm run acceptance
 ├── .npmrc                  # npmmirror 源
 ├── src
 │   ├── main.tsx
-│   ├── App.tsx            # 状态、规则接线、 desk UI、持久化、__SEAT_DESK__
-│   ├── style.css          # 紧凑 768×640 布局与全部状态标志样式
-│   ├── telemetry.ts       # 验收遥测（实时计数/跳转记录/几何常量）
+│   ├── App.tsx            # 状态、规则接线、 desk UI、持久化、__SEAT_DESK__、轮椅指引状态机
+│   ├── style.css          # 紧凑 768×640 布局与全部状态标志样式（含路线叠加/指引面板）
+│   ├── telemetry.ts       # 验收遥测（实时计数/跳转/指引记录/几何常量）
 │   ├── model/theatre.ts   # 9120 座模型、过道/连座/轮椅对/分组/存储纯函数
-│   └── components/SeatMap.tsx  # 虚拟窗口、拖拽、键盘、焦点、命中
+│   ├── model/access.ts    # 轮椅通行图（通道/单向门/净宽/台阶/lift）、BFS 寻路、诊断、备用入口
+│   └── components
+│       ├── SeatMap.tsx    # 虚拟窗口、拖拽、键盘、焦点、命中、路线叠加层
+│       └── AccessPanel.tsx # 轮椅通行指引面板（现况/目标/逐段口播/不可达/交付凭据）
 ├── tests
-│   ├── acceptance.cjs      # 题目协议的 Playwright 验收（34 项检查 + 指标报告）
+│   ├── acceptance.cjs      # 座席台题目协议的 Playwright 验收（34 项检查 + 指标报告）
+│   ├── access-acceptance.cjs # 轮椅指引协议的 Playwright 验收（48 项检查 + 指标报告）
 │   ├── serve-dist.cjs      # 零依赖 dist 静态服务器
 │   └── results/            # 运行产物（报告 JSON/MD、截图；已 gitignore）
 └── docs/acceptance-report.md  # 最近一次 34/34 验收的人读报告

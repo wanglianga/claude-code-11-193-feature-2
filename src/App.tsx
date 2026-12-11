@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { SeatMap, type SeatMapHandle } from './components/SeatMap';
+import { AccessPanel } from './components/AccessPanel';
 import { telemetry } from './telemetry';
 import {
   AISLE_AFTER_COL,
@@ -14,6 +15,16 @@ import {
   wheelchairPairKeys,
   type Level,
 } from './model/theatre';
+import {
+  accessGraph,
+  countInvalidatedChannels,
+  planGuidance,
+  positionOf,
+  type AccessState,
+  type Guidance,
+  type GuidanceRoute,
+} from './model/access';
+import type { GuidanceRecord } from './telemetry';
 
 type Tone = 'info' | 'success' | 'error';
 
@@ -26,6 +37,30 @@ export default function App() {
   const [reserved, setReserved] = useState<Set<string>>(() => loadReserved());
   const [message, setMessage] = useState('冷开完成：全场两层 9120 座已就绪。可拖图、点选或用方向键移动。');
   const [tone, setTone] = useState<Tone>('info');
+
+  // ---- 轮椅通行指引状态 ----
+  const graph = useMemo(() => accessGraph(), []);
+  const [access, setAccess] = useState<AccessState>({ entrance: 0, liftClosed: false, revision: 0 });
+  const [accessTarget, setAccessTarget] = useState<{ level: Level; row: number; col: number } | null>(null);
+  const [guidance, setGuidance] = useState<Guidance | null>(null);
+  const [issued, setIssued] = useState<{ revision: number; text: string } | null>(null);
+  const [lastWaitMs, setLastWaitMs] = useState<number | null>(null);
+  const [invalidated, setInvalidated] = useState(0);
+  const accessRef = useRef(access);
+  accessRef.current = access;
+  /** 上一版可交付路线，用于统计现况变化后失效的通道路段数。 */
+  const lastRouteRef = useRef<GuidanceRoute | null>(null);
+  const firstQueryDoneRef = useRef(false);
+  /** 每次指引计算的事件起点；layout effect 在结果提交 DOM 时据此算 readyMs。 */
+  const guidanceStartRef = useRef<number | null>(null);
+  const guidanceRef = useRef<Guidance | null>(null);
+  guidanceRef.current = guidance;
+  const accessTargetRef = useRef(accessTarget);
+  accessTargetRef.current = accessTarget;
+  const invalidatedRef = useRef(invalidated);
+  invalidatedRef.current = invalidated;
+  const issuedRef = useRef(issued);
+  issuedRef.current = issued;
 
   const mapRef = useRef<SeatMapHandle | null>(null);
   const windowReadoutRef = useRef<HTMLParagraphElement | null>(null);
@@ -52,10 +87,177 @@ export default function App() {
       getReserved: () => [...reservedRef.current],
       getSelection: () => [...selectionRef.current],
       getFocus: () => ({ level: levelRef.current, ...focusRef.current }),
+      getAccess: () => {
+        const a = accessRef.current;
+        const g = guidanceRef.current;
+        const activeRoute = g?.status === 'reachable' ? g.route : (g?.status === 'unreachable' ? (g.alternate?.route ?? null) : null);
+        return {
+          revision: a.revision,
+          entrance: a.entrance,
+          liftClosed: a.liftClosed,
+          targetKey: accessTargetRef.current
+            ? seatKey(accessTargetRef.current.level, accessTargetRef.current.row, accessTargetRef.current.col)
+            : null,
+          status: g ? g.status : 'idle',
+          alternateEntrance: g?.status === 'unreachable' ? (g.alternate?.entrance ?? null) : null,
+          distanceMeters: activeRoute?.distanceMeters ?? null,
+          segmentCount: activeRoute?.segments.length ?? 0,
+          invalidatedChannels: invalidatedRef.current,
+          deliveredRevision: issuedRef.current?.revision ?? null,
+        };
+      },
+      getAccessGuidance: () => {
+        const g = guidanceRef.current;
+        if (!g) return null;
+        const serialize = (r: GuidanceRoute) => ({
+          entrance: r.entrance,
+          distanceMeters: r.distanceMeters,
+          nodeIds: r.nodes,
+          channels: r.channels.map((c) => ({
+            no: c.no, from: c.from, to: c.to, kind: c.kind, widthCm: c.widthCm, oneWay: c.oneWay,
+          })),
+          segments: r.segments.map((s) => ({
+            index: s.index, heading: s.heading, kind: s.kind, meters: s.meters, turn: s.turn, channelNos: s.channelNos,
+            from: positionOf(s.startNodeId), to: positionOf(s.endNodeId),
+          })),
+          instructions: r.instructions,
+          usesLift: r.usesLift,
+        });
+        return {
+          revision: g.revision,
+          status: g.status,
+          reasonCodes: g.status === 'unreachable' ? g.reasons.map((r) => r.code) : [],
+          route: g.status === 'reachable' ? serialize(g.route) : null,
+          alternate: g.status === 'unreachable' && g.alternate ? {
+            ...serialize(g.alternate.route),
+            entrance: g.alternate.entrance,
+          } : null,
+        };
+      },
     };
   }, []);
 
   const groups = useMemo(() => deriveGroups(reserved), [reserved]);
+
+  /**
+   * 由同一份现况计算轮椅指引并落遥测。所有指引都在事件处理中同步完成，
+   * 入口/平台/目标变化后的下一帧即展示新现况的结果，旧指引随 revision 失配自动停用。
+   */
+  const computeGuidance = useCallback((
+    nextAccess: AccessState,
+    target: { level: Level; row: number; col: number },
+    scene: 'first' | 'neighbor' | 'graph-change' | 'recheck',
+  ): Guidance => {
+    const startedAt = performance.now();
+    guidanceStartRef.current = startedAt;
+    const result = planGuidance(graph, nextAccess, target);
+    const waitMs = performance.now() - startedAt;
+    const activeRoute =
+      result.status === 'reachable' ? result.route : (result.alternate?.route ?? null);
+    const invalidatedChannels = countInvalidatedChannels(graph, lastRouteRef.current, nextAccess);
+    lastRouteRef.current = activeRoute;
+    firstQueryDoneRef.current = true;
+
+    setGuidance(result);
+    setLastWaitMs(waitMs);
+    setInvalidated(invalidatedChannels);
+
+    const record: Omit<GuidanceRecord, 'seq' | 'at'> = {
+      scene,
+      revision: nextAccess.revision,
+      entrance: nextAccess.entrance,
+      liftClosed: nextAccess.liftClosed,
+      targetKey: seatKey(target.level, target.row, target.col),
+      status: result.status,
+      alternateEntrance: result.status === 'unreachable' ? (result.alternate?.entrance ?? null) : null,
+      distanceMeters: activeRoute?.distanceMeters ?? null,
+      segmentCount: activeRoute?.segments.length ?? 0,
+      explored: result.status === 'reachable' ? result.route.explored : result.alternate?.route.explored ?? 0,
+      invalidatedChannels,
+      waitMs,
+    };
+    telemetry.recordGuidance(record);
+    return result;
+  }, [graph]);
+
+  // 指引结果提交到 DOM 的时刻回填 readyMs：题面“变化后 450ms 内看到结果”的应用内测量，
+  // 不含 Playwright 鼠标 actionability 等测试驱动开销。
+  const stampedSeqRef = useRef(-1);
+  useLayoutEffect(() => {
+    const start = guidanceStartRef.current;
+    const recs = telemetry.guidance;
+    const last = recs[recs.length - 1];
+    if (start !== null && last && last.seq !== stampedSeqRef.current) {
+      stampedSeqRef.current = last.seq;
+      last.readyMs = performance.now() - start;
+      guidanceStartRef.current = null;
+    }
+  });
+
+  /** 选中一个轮椅目标：座图切到目标楼层并聚焦，随后按当前现况出指引。 */
+  const pickAccessTarget = (targetLevel: Level, row: number, col: number) => {
+    const current = accessRef.current;
+    const target = { level: targetLevel, row, col };
+    setAccessTarget(target);
+    if (targetLevel !== levelRef.current) {
+      setLevel(targetLevel);
+      setSelection([]);
+      setFocus({ row, col });
+      // 目标揭示由 SeatMap 的切楼 layout effect 在同一提交周期完成，无需额外帧。
+    } else {
+      setFocus({ row, col });
+      mapRef.current?.ensureSeatVisible(row, col);
+    }
+    const scene = !firstQueryDoneRef.current
+      ? 'first'
+      : 'neighbor';
+    computeGuidance(current, target, scene);
+  };
+
+  const switchAccessEntrance = () => {
+    const prev = accessRef.current;
+    const nextAccess: AccessState = {
+      ...prev,
+      entrance: (prev.entrance === 0 ? 1 : 0) as 0 | 1,
+      revision: prev.revision + 1,
+    };
+    setAccess(nextAccess);
+    if (accessTarget) computeGuidance(nextAccess, accessTarget, 'graph-change');
+  };
+
+  const toggleLift = () => {
+    const prev = accessRef.current;
+    const nextAccess: AccessState = {
+      ...prev,
+      liftClosed: !prev.liftClosed,
+      revision: prev.revision + 1,
+    };
+    setAccess(nextAccess);
+    if (accessTarget) computeGuidance(nextAccess, accessTarget, 'graph-change');
+  };
+
+  const acceptAlternateEntrance = (entrance: 0 | 1) => {
+    const prev = accessRef.current;
+    if (prev.entrance === entrance || !accessTarget) return;
+    const nextAccess: AccessState = { ...prev, entrance, revision: prev.revision + 1 };
+    setAccess(nextAccess);
+    computeGuidance(nextAccess, accessTarget, 'graph-change');
+  };
+
+  const issueGuidance = () => {
+    if (!guidance || guidance.status !== 'reachable') return;
+    if (guidance.revision !== accessRef.current.revision) return; // 现况已变，禁止交付旧指引
+    const r = guidance.route;
+    const text =
+      `入口${r.entrance + 1} 至${r.target.level === 1 ? '楼上' : '楼下'}第${r.target.row + 1}排第${r.target.col + 1}号 ` +
+      `${r.distanceMeters}米：${r.instructions.join('；')}`;
+    setIssued({ revision: r.revision, text });
+  };
+
+  /**
+   * 座图点座统一入口：保留原有预留核对逻辑，同时“每次点座”按当前现况
+   * 给出该座的轮椅指引（已预留座也照常出指引）。引用稳定，避免击穿 SeatButton memo。
+   */
 
   /** 切楼：清空当前未确认选择、焦点回到该层首排首座；SeatMap 同步把画面归零。 */
   const switchLevel = (next: Level) => {
@@ -73,7 +275,7 @@ export default function App() {
   };
 
   /** 点选/键盘 Enter 统一入口：负责焦点、已留拦截、轮椅成对、跨过道拒绝、普通连座累加。 */
-  const chooseSeat = (row: number, col: number) => {
+  const chooseSeat = useCallback((row: number, col: number) => {
     const lvl = levelRef.current;
     const key = seatKey(lvl, row, col);
     setFocus({ row, col });
@@ -128,7 +330,19 @@ export default function App() {
     setSelection([...current, key]);
     setTone('success');
     setMessage(`已点选 ${LEVEL_NAME[lvl]} 第${row + 1}排第${col + 1}号（${key}），可继续点选同段相邻座位组成连座。`);
-  };
+  }, []);
+
+  /**
+   * 座图点座统一入口：保留原有预留核对逻辑，同时“每次点座”按当前现况
+   * 给出该座的轮椅指引（已预留座也照常出指引）。引用稳定以保住 SeatButton memo。
+   */
+  const handleSeatSelect = useCallback((row: number, col: number) => {
+    chooseSeat(row, col);
+    const target = { level: levelRef.current, row, col };
+    setAccessTarget(target);
+    const scene = !firstQueryDoneRef.current ? 'first' : 'neighbor';
+    computeGuidance(accessRef.current, target, scene);
+  }, [chooseSeat, computeGuidance]);
 
   const reserveSelection = () => {
     const current = selectionRef.current;
@@ -276,9 +490,14 @@ export default function App() {
         focus={focus}
         selection={selection}
         reserved={reserved}
+        route={
+          guidance?.status === 'reachable'
+            ? guidance.route
+            : (guidance?.status === 'unreachable' ? (guidance.alternate?.route ?? null) : null)
+        }
         windowReadoutRef={windowReadoutRef}
         onFocus={setFocus}
-        onSeatSelect={chooseSeat}
+        onSeatSelect={handleSeatSelect}
       />
 
       <div className="statusbar">
@@ -327,6 +546,20 @@ export default function App() {
           )}
         </div>
       </section>
+
+      <AccessPanel
+        access={access}
+        target={accessTarget}
+        guidance={guidance}
+        issued={issued}
+        lastWaitMs={lastWaitMs}
+        invalidatedChannels={invalidated}
+        onSwitchEntrance={switchAccessEntrance}
+        onToggleLift={toggleLift}
+        onPickTarget={pickAccessTarget}
+        onAcceptAlternate={acceptAlternateEntrance}
+        onIssue={issueGuidance}
+      />
     </main>
   );
 }

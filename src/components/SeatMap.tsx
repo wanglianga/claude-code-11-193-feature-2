@@ -5,6 +5,7 @@ import {
   useEffect,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -26,11 +27,18 @@ import {
   type Level,
   type SeatKind,
 } from '../model/theatre';
+import {
+  positionOf,
+  type GuidanceRoute,
+  type TurnSegment,
+} from '../model/access';
 import { telemetry } from '../telemetry';
 
 export interface SeatMapHandle {
   /** 把目标座移动到锚点位置（按钮/排跳转使用），并更新焦点坐标。 */
   jumpTo: (row: number, col: number, kind?: 'button' | 'row-jump') => void;
+  /** 仅当目标座不在视口内时最小滚动使其可见；已可见则零状态变化、不重建座位树。 */
+  ensureSeatVisible: (row: number, col: number) => void;
 }
 
 interface SeatMapProps {
@@ -38,6 +46,8 @@ interface SeatMapProps {
   focus: { row: number; col: number };
   selection: readonly string[];
   reserved: ReadonlySet<string>;
+  /** 当前现况下生效的轮椅路线（含备用入口路线）；null 表示无指引或不可达。 */
+  route: GuidanceRoute | null;
   windowReadoutRef: RefObject<HTMLParagraphElement | null>;
   onFocus: (focus: { row: number; col: number }) => void;
   onSeatSelect: (row: number, col: number) => void;
@@ -120,10 +130,92 @@ const SeatButton = memo(function SeatButton(props: SeatButtonProps) {
   );
 });
 
-export const SeatMap = forwardRef<SeatMapHandle, SeatMapProps>(function SeatMap(
-  { level, focus, selection, reserved, windowReadoutRef, onFocus, onSeatSelect },
-  ref,
-) {
+/**
+ * 轮椅路线叠加层：与座位同处 #seat-layer 坐标系，layer 平移时路线随之一致移动，
+ * 拖动期间零额外计算。仅在指引存在时挂载。
+ */
+const RouteOverlay = memo(function RouteOverlay({
+  level,
+  route,
+}: {
+  level: Level;
+  route: GuidanceRoute;
+}) {
+  interface Point {
+    x: number;
+    y: number;
+    id: number;
+  }
+  const centerOf = (id: number): Point => {
+    const p = positionOf(id);
+    return { x: xOf(level, p.col) + PITCH / 2, y: yOf(p.row) + PITCH / 2, id };
+  };
+  // 跨层路线在每层各自形成连续折线：按楼层把节点切成若干 run。
+  const runs: Point[][] = [];
+  let current: Point[] = [];
+  for (const id of route.nodes) {
+    if (positionOf(id).level !== level) {
+      if (current.length) runs.push(current);
+      current = [];
+    } else {
+      current.push(centerOf(id));
+    }
+  }
+  if (current.length) runs.push(current);
+
+  const entranceId = route.entrance === 0 ? 0 : ROWS * COLS;
+  const targetId = route.nodes[route.nodes.length - 1];
+  const turnMarkers: { p: Point; seg: TurnSegment }[] = [];
+  for (const seg of route.segments) {
+    if (positionOf(seg.endNodeId).level === level) turnMarkers.push({ p: centerOf(seg.endNodeId), seg });
+  }
+
+  return (
+    <svg
+      className="route-overlay"
+      width={contentWidth(level)}
+      height={contentHeight}
+      aria-hidden="true"
+    >
+      {runs.map((run, i) => (
+        <polyline
+          key={`run-${i}`}
+          className="route-line"
+          points={run.map((p) => `${p.x},${p.y}`).join(' ')}
+          fill="none"
+        />
+      ))}
+      {positionOf(entranceId).level === level && (
+        <g className="route-entrance" transform={`translate(${centerOf(entranceId).x},${centerOf(entranceId).y})`}>
+          <circle r="9" />
+          <text textAnchor="middle" dy="3">入</text>
+        </g>
+      )}
+      {turnMarkers.map(({ p, seg }) => {
+        const isTarget = p.id === targetId;
+        const isLift = seg.kind === 'lift';
+        return (
+          <g
+            key={`turn-${seg.index}`}
+            className={isTarget ? 'route-target' : isLift ? 'route-lift' : 'route-turn'}
+            transform={`translate(${p.x},${p.y})`}
+          >
+            <circle r="8" />
+            <text textAnchor="middle" dy="3">
+              {isTarget ? '座' : isLift ? '梯' : seg.index}
+            </text>
+          </g>
+        );
+      })}
+    </svg>
+  );
+});
+
+export const SeatMap = memo(
+  forwardRef<SeatMapHandle, SeatMapProps>(function SeatMap(
+    { level, focus, selection, reserved, route, windowReadoutRef, onFocus, onSeatSelect },
+    ref,
+  ) {
   const mapRef = useRef<HTMLDivElement | null>(null);
   const layerRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef({ x: 0, y: 0 });
@@ -244,17 +336,49 @@ export const SeatMap = forwardRef<SeatMapHandle, SeatMapProps>(function SeatMap(
     ref,
     () => ({
       jumpTo: (row, col, kind = 'button') => navigateTo(row, col, 'anchor', kind),
+      ensureSeatVisible: (row, col) => {
+        const lvl = levelRef.current;
+        const { w, h } = sizeRef.current;
+        const sx = xOf(lvl, col);
+        const sy = yOf(row);
+        const { x, y } = scrollRef.current;
+        const visible =
+          sx >= x + KEY_VISIBLE_MARGIN &&
+          sx + PITCH <= x + w - KEY_VISIBLE_MARGIN &&
+          sy >= y + KEY_VISIBLE_MARGIN &&
+          sy + PITCH <= y + h - KEY_VISIBLE_MARGIN;
+        if (visible) {
+          // 已在视口内：只更新焦点，不触碰滚动/视口范围，座位树零重建。
+          onFocusRef.current({ row, col });
+          return;
+        }
+        navigateTo(row, col, 'ensure', 'button');
+      },
     }),
     [navigateTo],
   );
 
   // 切楼：原子切换到新楼层并把视口归零（两层过道几何不同，杜绝沿用上一层位移/命中）。
+  // 若焦点座不在原点视口内（轮椅指引跨层选座），在同一提交周期内最小滚动揭示，避免额外一帧。
+  const focusPropRef = useRef(focus);
+  focusPropRef.current = focus;
   useLayoutEffect(() => {
     levelRef.current = level;
     scrollRef.current = { x: 0, y: 0 };
     applyTransform();
     commitView();
-  }, [level, applyTransform, commitView]);
+    const f = focusPropRef.current;
+    if (f.row !== 0 || f.col !== 0) {
+      const { w, h } = sizeRef.current;
+      const sx = xOf(level, f.col);
+      const sy = yOf(f.row);
+      const outX = sx + PITCH > w - KEY_VISIBLE_MARGIN || sx < KEY_VISIBLE_MARGIN;
+      const outY = sy + PITCH > h - KEY_VISIBLE_MARGIN || sy < KEY_VISIBLE_MARGIN;
+      if (outX || outY) navigateTo(f.row, f.col, 'ensure', 'button');
+    }
+    // 仅在楼层切换时执行；focus 变化由键盘/按钮各自的 navigateTo 处理。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [level, applyTransform, commitView, navigateTo]);
 
   // 原生拖拽：位移直接写 transform（每帧一次 rAF 合并窗口计算），拖动期间不触发座位树 React 渲染。
   useEffect(() => {
@@ -343,18 +467,25 @@ export const SeatMap = forwardRef<SeatMapHandle, SeatMapProps>(function SeatMap(
     };
   }, [applyTransform, commitView, scheduleRangeUpdate, syncReadout]);
 
-  // 焦点座移动 DOM 焦点并加上可见焦点环（键盘落点可被 activeElement / data-focused 识别）。
+  // 焦点座移动 DOM 焦点并加上可见焦点环。class 直接在 DOM 上切换，
+// 不经过座位树重渲染（键盘落点可被 activeElement / .seat.focused 识别）。
   const focusKey = seatKey(level, focus.row, focus.col);
+  const focusedElRef = useRef<HTMLElement | null>(null);
   useEffect(() => {
+    const layer = layerRef.current;
+    focusedElRef.current?.classList.remove('focused');
+    focusedElRef.current = null;
     if (firstFocusEffect.current) {
       firstFocusEffect.current = false;
       return;
     }
-    const el = layerRef.current?.querySelector<HTMLButtonElement>(
-      `[data-seat="${focusKey}"]`,
-    );
-    el?.focus({ preventScroll: true });
-  }, [focusKey]);
+    const el = layer?.querySelector<HTMLButtonElement>(`[data-seat="${focusKey}"]`);
+    if (el) {
+      el.classList.add('focused');
+      focusedElRef.current = el;
+      el.focus({ preventScroll: true });
+    }
+  }, [focusKey, range]);
 
   const handleKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
     const targetIsMap = e.target === e.currentTarget;
@@ -403,48 +534,51 @@ export const SeatMap = forwardRef<SeatMapHandle, SeatMapProps>(function SeatMap(
     navigateTo(nr, nc, 'ensure', 'keyboard');
   };
 
-  const seats: React.ReactNode[] = [];
-  const selectedSet = new Set(selection);
-  const focusedKey = focusKey;
-  for (let row = range.r0; row <= range.r1; row += 1) {
-    for (let col = range.c0; col <= range.c1; col += 1) {
-      const keyId = seatKey(level, row, col);
-      const kind = seatKind(level, row, col);
-      const classes = [
-        'seat',
-        reserved.has(keyId) ? 'sold' : '',
-        kind === 'wheel' ? 'wheel' : '',
-        kind === 'companion' ? 'companion' : '',
-        selectedSet.has(keyId) ? 'selected' : '',
-        keyId === focusedKey ? 'focused' : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-      const title =
-        kind === 'wheel'
-          ? '轮椅位：与登记陪同位（第6号）成对预留/退回'
-          : kind === 'companion'
-            ? '轮椅登记陪同位：与第5号轮椅位成对预留/退回'
-            : undefined;
-      seats.push(
-        <SeatButton
-          key={keyId}
-          keyId={keyId}
-          level={level}
-          row={row}
-          col={col}
-          kind={kind}
-          left={xOf(level, col)}
-          top={yOf(row)}
-          className={classes}
-          label={`第${row + 1}排${col + 1}号`}
-          pressed={selectedSet.has(keyId)}
-          title={title}
-          onSelect={onSeatSelect}
-        />,
-      );
+  // 座位元素只在视口范围/楼层/预留/选择/选择回调变化时重建；焦点（focused）不进依赖，
+  // 改由下方 layout effect 直接切换两个节点的 class，避免每次聚焦重建整棵 640 节点的座位树。
+  const seats: React.ReactNode[] = useMemo(() => {
+    const out: React.ReactNode[] = [];
+    const selectedSet = new Set(selection);
+    for (let row = range.r0; row <= range.r1; row += 1) {
+      for (let col = range.c0; col <= range.c1; col += 1) {
+        const keyId = seatKey(level, row, col);
+        const kind = seatKind(level, row, col);
+        const classes = [
+          'seat',
+          reserved.has(keyId) ? 'sold' : '',
+          kind === 'wheel' ? 'wheel' : '',
+          kind === 'companion' ? 'companion' : '',
+          selectedSet.has(keyId) ? 'selected' : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        const title =
+          kind === 'wheel'
+            ? '轮椅位：与登记陪同位（第6号）成对预留/退回'
+            : kind === 'companion'
+              ? '轮椅登记陪同位：与第5号轮椅位成对预留/退回'
+              : undefined;
+        out.push(
+          <SeatButton
+            key={keyId}
+            keyId={keyId}
+            level={level}
+            row={row}
+            col={col}
+            kind={kind}
+            left={xOf(level, col)}
+            top={yOf(row)}
+            className={classes}
+            label={`第${row + 1}排${col + 1}号`}
+            pressed={selectedSet.has(keyId)}
+            title={title}
+            onSelect={onSeatSelect}
+          />,
+        );
+      }
     }
-  }
+    return out;
+  }, [range, level, reserved, selection, onSeatSelect]);
 
   const aisleBoundary = AISLE_AFTER_COL[level];
   const aisleStripLeft = xOf(level, aisleBoundary) + PITCH;
@@ -472,8 +606,10 @@ export const SeatMap = forwardRef<SeatMapHandle, SeatMapProps>(function SeatMap(
         >
           <span className="aisle-label">过道</span>
         </div>
+        {route ? <RouteOverlay level={level} route={route} /> : null}
         {seats}
       </div>
     </div>
   );
-});
+  }),
+);
